@@ -21,6 +21,14 @@ import warnings
 import regex
 import websockets
 
+from service_protocol import (
+    build_error_event,
+    build_mode_set_event,
+    build_result_payload,
+    build_started_event,
+    build_stopped_event,
+)
+
 warnings.filterwarnings('ignore')
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 logger = logging.getLogger(__name__)
@@ -226,7 +234,16 @@ class HybridSpeakerTracker:
 class RealtimeASRSession:
     """Manages a single streaming ASR session."""
 
-    def __init__(self, vllm_engine, asr_kwargs, vad, spk_tracker=None, sample_rate=16000, chunk_ms=960):
+    def __init__(
+        self,
+        vllm_engine,
+        asr_kwargs,
+        vad,
+        spk_tracker=None,
+        sample_rate=16000,
+        chunk_ms=960,
+        response_mode="streaming",
+    ):
         self.vllm_engine = vllm_engine
         self.asr_kwargs = asr_kwargs
         self.vad = vad
@@ -245,6 +262,7 @@ class RealtimeASRSession:
         self.spk_tracker = spk_tracker
         self.use_context = True
         self.is_active = False
+        self.response_mode = response_mode
 
     def add_audio(self, pcm_bytes):
         audio_int16 = np.frombuffer(pcm_bytes, dtype=np.int16)
@@ -269,8 +287,14 @@ class RealtimeASRSession:
                 logger.info(f"Locked: [{seg[0]}-{seg[1]}ms] \"{seg_text[:40]}\"")
 
     def should_decode(self):
+        if self.response_mode != "streaming":
+            return False
         threshold = self.first_chunk_samples if not self.first_decode_done else self.chunk_samples
         return (len(self.audio_buffer) - self.last_decode_samples) >= threshold
+
+    def set_response_mode(self, mode: str):
+        if mode in {"streaming", "non_streaming"}:
+            self.response_mode = mode
 
     @torch.no_grad()
     def decode(self, is_final=False):
@@ -373,12 +397,15 @@ class RealtimeASRSession:
         partial = self.last_partial_text
         partial_start = self.vad.current_speech_start or duration_ms
 
-        if is_final:
-            return {"sentences": sentences, "partial": "", "partial_start_ms": 0,
-                    "duration_ms": duration_ms, "is_final": True}
-        return {"sentences": sentences, "partial": partial,
-                "partial_start_ms": partial_start,
-                "duration_ms": duration_ms, "is_final": False}
+        return build_result_payload(
+            sentences=sentences,
+            partial=partial,
+            partial_start_ms=partial_start,
+            duration_ms=duration_ms,
+            is_final=is_final,
+            transport="websocket",
+            mode=self.response_mode,
+        )
 
     def reset(self):
         self.audio_buffer = np.array([], dtype=np.float32)
@@ -436,11 +463,40 @@ def load_models(args):
     return _vllm_engine, _asr_kwargs, _vad_model, _spk_model
 
 
-async def handle_client(websocket, args):
+def create_session(args):
     vllm_engine, asr_kwargs, vad_model, spk_model = load_models(args)
     vad = DynamicStreamingVAD(vad_model)
     spk_tracker = HybridSpeakerTracker(spk_model, args.device)
-    session = RealtimeASRSession(vllm_engine, asr_kwargs, vad, spk_tracker=spk_tracker)
+    return RealtimeASRSession(vllm_engine, asr_kwargs, vad, spk_tracker=spk_tracker)
+
+
+def _parse_text_command(raw_message: str):
+    message = (raw_message or "").strip()
+    if not message:
+        return "unknown", {}
+    if message.startswith("{"):
+        try:
+            payload = json.loads(message)
+        except json.JSONDecodeError:
+            return "unknown", {}
+        return str(payload.get("event") or "").strip().lower() or "unknown", payload
+
+    upper = message.upper()
+    if upper == "START":
+        return "start", {}
+    if upper == "STOP":
+        return "stop", {}
+    if upper.startswith("HOTWORDS:"):
+        return "set_hotwords", {"hotwords": message[9:]}
+    if upper.startswith("LANGUAGE:"):
+        return "set_language", {"language": message[9:].strip()}
+    if upper.startswith("MODE:"):
+        return "set_mode", {"mode": message[5:].strip().lower()}
+    return "unknown", {}
+
+
+async def handle_client(websocket, args):
+    session = create_session(args)
     logger.info(f"Client connected: {websocket.remote_address}")
 
     decode_interval = args.decode_interval
@@ -449,32 +505,41 @@ async def handle_client(websocket, args):
     try:
         async for message in websocket:
             if isinstance(message, str):
-                cmd = message.strip()
-                if cmd.upper() == "START":
+                event, payload = _parse_text_command(message)
+                if event == "start":
                     session.reset()
                     session.is_active = True
-                    await websocket.send(json.dumps({"event": "started"}))
-                    logger.info("Session started")
-                elif cmd.upper().startswith("HOTWORDS:"):
-                    hw_str = cmd[9:]
+                    mode = str(payload.get("mode") or session.response_mode or "streaming").strip().lower()
+                    session.set_response_mode(mode)
+                    await websocket.send(json.dumps(build_started_event(session.response_mode)))
+                    logger.info("Session started: mode=%s", session.response_mode)
+                elif event == "set_hotwords":
+                    hw_str = str(payload.get("hotwords") or "")
                     hotwords = [w.strip() for w in hw_str.split(",") if w.strip()]
                     session.asr_kwargs = dict(session.asr_kwargs)
                     session.asr_kwargs["hotwords"] = hotwords
                     await websocket.send(json.dumps({"event": "hotwords_set", "hotwords": hotwords}))
                     logger.info(f"Hotwords set: {len(hotwords)} words")
-                elif cmd.upper().startswith("LANGUAGE:"):
-                    lang = cmd[9:].strip()
+                elif event == "set_language":
+                    lang = str(payload.get("language") or "").strip()
                     session.asr_kwargs = dict(session.asr_kwargs)
                     session.asr_kwargs["language"] = lang if lang else None
                     await websocket.send(json.dumps({"event": "language_set", "language": lang}))
                     logger.info(f"Language set: {lang}")
-                elif cmd.upper() == "STOP":
+                elif event == "set_mode":
+                    mode = str(payload.get("mode") or "").strip().lower()
+                    session.set_response_mode(mode)
+                    await websocket.send(json.dumps(build_mode_set_event(session.response_mode)))
+                    logger.info("Mode set: %s", session.response_mode)
+                elif event == "stop":
                     if session.is_active and len(session.audio_buffer) > 0:
                         result = session.decode(is_final=True)
                         await websocket.send(json.dumps(result))
                         logger.info(f"Final: {len(result['sentences'])} sentences")
                         session.is_active = False
-                    await websocket.send(json.dumps({"event": "stopped"}))
+                    await websocket.send(json.dumps(build_stopped_event(session.response_mode)))
+                else:
+                    await websocket.send(json.dumps(build_error_event("unknown command", code="unknown_command")))
             elif isinstance(message, bytes) and session.is_active:
                 session.add_audio(message)
                 now = time.time()
@@ -487,9 +552,13 @@ async def handle_client(websocket, args):
         logger.info("Client disconnected")
     except Exception as e:
         logger.error(f"Error: {e}", exc_info=True)
+        try:
+            await websocket.send(json.dumps(build_error_event(str(e))))
+        except Exception:
+            pass
 
 
-async def main(args):
+async def serve(args):
     load_models(args)
     logger.info(f"Server on ws://0.0.0.0:{args.port}")
     async with websockets.serve(
@@ -499,7 +568,7 @@ async def main(args):
         await asyncio.Future()
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description="Fun-ASR-Nano Streaming WebSocket Server")
     parser.add_argument("--port", type=int, default=10095)
     parser.add_argument("--model", type=str, default="FunAudioLLM/Fun-ASR-Nano-2512")
@@ -515,4 +584,8 @@ if __name__ == "__main__":
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.8)
     parser.add_argument("--max-model-len", type=int, default=2048)
     args = parser.parse_args()
-    asyncio.run(main(args))
+    asyncio.run(serve(args))
+
+
+if __name__ == "__main__":
+    main()

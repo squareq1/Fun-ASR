@@ -265,7 +265,7 @@ for r in results:
 
 ```bash
 # Start server (with dynamic VAD + speaker diarization)
-python serve_realtime_ws.py --port 10095 --language 中文 --tensor-parallel-size 2
+python serve_realtime_ws.py --port 10095 --language 中文 --tensor-parallel-size 1
 
 # Browser client
 open client_mic.html
@@ -273,6 +273,8 @@ open client_mic.html
 # Python client
 python client_python.py --server ws://localhost:10095 --mic
 ```
+
+`--tensor-parallel-size` must not exceed the number of visible GPUs. On systems without `nvcc`, the server automatically disables the FlashInfer sampler and falls back to vLLM's native sampler.
 
 **WebSocket Protocol:**
 ```
