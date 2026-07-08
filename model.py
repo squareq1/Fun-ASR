@@ -23,6 +23,13 @@ from tools.utils import forced_align
 dtype_map = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 
 
+def _autocast_device_type(device_value) -> str:
+    device_type = torch.device(device_value).type
+    if device_type in {"cuda", "xpu", "mps", "npu"}:
+        return device_type
+    return "cpu"
+
+
 @tables.register("model_classes", "FunASRNano")
 class FunASRNano(nn.Module):
     def __init__(
@@ -232,7 +239,7 @@ class FunASRNano(nn.Module):
 
         device_type = next(self.parameters()).device.type
         with torch.autocast(
-            device_type=device_type if device_type in ["cuda", "xpu", "mps"] else "cpu",
+            device_type=_autocast_device_type(device_type),
             enabled=True if self.llm_dtype != "fp32" else False,
             dtype=dtype_map[self.llm_dtype],
         ):
@@ -609,6 +616,7 @@ class FunASRNano(nn.Module):
             **kwargs,
         )
 
+    @torch.inference_mode()
     def inference_llm(
         self,
         data_in,
@@ -651,7 +659,7 @@ class FunASRNano(nn.Module):
 
         device_type = torch.device(kwargs.get("device", "cuda")).type
         with torch.autocast(
-            device_type=device_type if device_type in ["cuda", "xpu", "mps"] else "cpu",
+            device_type=_autocast_device_type(device_type),
             enabled=True if llm_dtype != "fp32" else False,
             dtype=dtype_map[llm_dtype],
         ):
