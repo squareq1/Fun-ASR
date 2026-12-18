@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import subprocess
 import wave
 from pathlib import Path
 
@@ -12,19 +13,37 @@ SAMPLE_RATE = 16000
 
 
 def load_audio_array(file_path: str | Path) -> np.ndarray:
+    """将上传音频解码为 16 kHz 单声道采样。"""
     path = Path(file_path)
     if path.suffix.lower() == ".wav":
-        return _load_wav_with_stdlib(path)
+        try:
+            return _load_wav_with_stdlib(path)
+        except (wave.Error, EOFError):
+            pass
+    return _load_with_ffmpeg(path)
 
+
+def _load_with_ffmpeg(path: Path) -> np.ndarray:
     try:
-        waveform, sample_rate = torchaudio.load(str(path))
-    except Exception as exc:  # pragma: no cover - non-wav fallback path
-        raise RuntimeError(
-            f"Unable to load audio file {path}. "
-            "For non-wav files, install the required torchaudio/torchcodec stack."
-        ) from exc
-
-    return _normalize_waveform_tensor(waveform, sample_rate)
+        decoded = subprocess.run(
+            [
+                "ffmpeg", "-nostdin", "-v", "error",
+                "-protocol_whitelist", "file,pipe",
+                "-format_whitelist", "wav,mp3,mov,aac,flac,ogg,matroska,webm,amr,aiff",
+                "-i", str(path), "-map", "0:a:0",
+                "-ac", "1", "-ar", str(SAMPLE_RATE),
+                "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            check=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("FFmpeg 无法解码上传的音频") from exc
+    if not decoded.stdout:
+        raise RuntimeError("上传文件没有可用的音频采样")
+    return np.frombuffer(decoded.stdout, dtype="<f4")
 
 
 def _load_wav_with_stdlib(path: Path) -> np.ndarray:
@@ -43,10 +62,10 @@ def _load_wav_with_stdlib(path: Path) -> np.ndarray:
     elif sample_width == 4:
         audio = np.frombuffer(raw, dtype=np.int32).astype(np.float32) / 2147483648.0
     else:
-        raise RuntimeError(f"Unsupported WAV sample width: {sample_width}")
+        raise wave.Error(f"Unsupported WAV sample width: {sample_width}")
 
     if channels > 1:
-        audio = audio.reshape(-1, channels)[:, 0]
+        audio = audio.reshape(-1, channels).mean(axis=1)
 
     waveform = torch.from_numpy(audio).unsqueeze(0)
     return _normalize_waveform_tensor(waveform, sample_rate)
@@ -54,7 +73,7 @@ def _load_wav_with_stdlib(path: Path) -> np.ndarray:
 
 def _normalize_waveform_tensor(waveform: torch.Tensor, sample_rate: int) -> np.ndarray:
     if waveform.shape[0] > 1:
-        waveform = waveform[:1]
+        waveform = waveform.mean(dim=0, keepdim=True)
     if sample_rate != SAMPLE_RATE:
         waveform = torchaudio.functional.resample(waveform, sample_rate, SAMPLE_RATE)
     return waveform.squeeze(0).numpy().astype(np.float32)

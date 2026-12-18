@@ -199,6 +199,44 @@ if __name__ == "__main__":
 <img src="images/compare_zh.png" width="800" />
 </div>
 
+## HTTP / WebSocket 服务说明
+
+### WebSocket 实时服务
+
+```bash
+# 启动统一服务（HTTP + WebSocket 共用一个进程）
+python serve_http.py --port 10096 --language 中文 --tensor-parallel-size 2
+```
+
+支持两种模式：
+
+- `MODE:streaming`：返回流式 partial + 最终结果
+- `MODE:non_streaming`：仅在 `STOP` 后返回最终结果
+
+推荐 WebSocket 路径：
+
+```text
+ws://localhost:10096/ws
+```
+
+### HTTP 服务
+
+```bash
+python serve_http.py --port 10096 --language 中文 --tensor-parallel-size 2
+```
+
+接口：
+
+- `GET /health`
+- `POST /recognize`：非流式 multipart 上传，返回单次最终 JSON 结果
+- `POST /recognize/stream`：流式 multipart 上传，返回 NDJSON 结果流
+
+推荐单进程模式：
+
+- HTTP 与 WebSocket 共用一个进程
+- 只加载一份模型
+- 使用 `serve_http.py` 时，不需要再单独启动 `serve_realtime_ws.py`
+
 ## 优秀三方工作
 
 - **[Fun-ASR-vllm](https://github.com/yuekaizhang/Fun-ASR-vllm)**（[@yuekaizhang](https://github.com/yuekaizhang)）— 社区实现的 Fun-ASR vLLM 方案，支持批量推理和 NVIDIA Triton Inference Server 高并发部署。参见 [#34](https://github.com/FunAudioLLM/Fun-ASR/issues/34)。

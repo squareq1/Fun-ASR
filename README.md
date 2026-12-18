@@ -264,17 +264,15 @@ for r in results:
 ### Real-time WebSocket Service
 
 ```bash
-# Start server (with dynamic VAD + speaker diarization)
-python serve_realtime_ws.py --port 10095 --language 中文 --tensor-parallel-size 1
+# Start unified server (HTTP + WebSocket in one process)
+python serve_http.py --port 10096 --language 中文 --tensor-parallel-size 2
 
 # Browser client
 open client_mic.html
 
 # Python client
-python client_python.py --server ws://localhost:10095 --mic
+python client_python.py --server ws://localhost:10096/ws --mic
 ```
-
-`--tensor-parallel-size` must not exceed the number of visible GPUs. On systems without `nvcc`, the server automatically disables the FlashInfer sampler and falls back to vLLM's native sampler.
 
 **WebSocket Protocol:**
 ```
@@ -282,6 +280,38 @@ Client: "START" → Server: {"event":"started"}
 Client: [audio bytes] → Server: {"sentences":[...], "partial":"..."}
 Client: "STOP" → Server: {"sentences":[...], "is_final":true}
 ```
+
+**Mode switch:**
+```
+Client: "MODE:streaming" -> Server: {"event":"mode_set","mode":"streaming"}
+Client: "MODE:non_streaming" -> Server: {"event":"mode_set","mode":"non_streaming"}
+```
+
+In `non_streaming` mode the server suppresses partial pushes and only returns the final result after `STOP`.
+
+The recommended WebSocket path is:
+
+```text
+ws://localhost:10096/ws
+```
+
+### HTTP Service
+
+```bash
+python serve_http.py --port 10096 --language 中文 --tensor-parallel-size 2
+```
+
+Endpoints:
+
+- `GET /health`
+- `POST /recognize` - non-streaming multipart upload, returns one final JSON result
+- `POST /recognize/stream` - streaming multipart upload, returns NDJSON result messages
+
+This is the recommended single-process setup:
+
+- HTTP and WebSocket share one process
+- Only one model instance is loaded
+- You do not need to start `serve_realtime_ws.py` when using `serve_http.py`
 
 ### Streaming SDK
 

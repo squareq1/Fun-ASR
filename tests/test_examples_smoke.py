@@ -10,6 +10,8 @@ EXAMPLE_FILES = [
     Path("examples/speaker_diarization.py"),
     Path("examples/vllm_batch.py"),
     Path("examples/streaming_sdk.py"),
+    Path("serve_http.py"),
+    Path("serve_realtime_ws.py"),
 ]
 README_EXAMPLE_LINKS = {
     "README.md": "[Runnable examples](examples/README.md)",

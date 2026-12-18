@@ -79,6 +79,29 @@ def _clean_asr_text(text):
     return text.strip()
 
 
+def _generate_asr(engine, audio_tensor, *, asr_kwargs, max_new_tokens, device):
+    """统一调用 GPU vLLM 与 CPU FunASR PyTorch 后端。"""
+    if device.startswith("cpu"):
+        results = engine.generate(
+            input=[audio_tensor],
+            cache={},
+            batch_size=1,
+            language=asr_kwargs.get("language"),
+            hotwords=asr_kwargs.get("hotwords") or [],
+            max_length=max_new_tokens,
+            llm_dtype="fp32",
+            itn=True,
+        )
+    else:
+        results = engine.generate(
+            inputs=[audio_tensor],
+            hotwords=asr_kwargs.get("hotwords"),
+            language=asr_kwargs.get("language"),
+            max_new_tokens=max_new_tokens,
+        )
+    return results[0]["text"] if results else ""
+
+
 from funasr.models.fsmn_vad_streaming.dynamic_vad import DynamicStreamingVAD
 
 
@@ -100,6 +123,20 @@ class HybridSpeakerTracker:
         self.all_embeddings = []
         self.display_map = {}
         self.next_display_id = 0
+
+    @torch.no_grad()
+    def diarize_file(self, audio, segments, sample_rate):
+        """使用全部语音段聚类，返回说话人的时间区间。"""
+        chunks = self.sv_chunk([
+            [start / 1000, end / 1000, audio[start * sample_rate // 1000:end * sample_rate // 1000]]
+            for start, end in segments
+        ])
+        if not chunks:
+            return []
+        results = self.spk_model.generate(input=[chunk[2] for chunk in chunks], cache={}, is_final=True)
+        embeddings = torch.cat([result["spk_embedding"] for result in results], dim=0).cpu()
+        labels = np.asarray(self.cluster_backend(embeddings, oracle_num=None))
+        return self.postprocess(chunks, None, labels, embeddings)
 
     @torch.no_grad()
     def assign_streaming(self, audio_samples, seg_start_s, seg_end_s, sentence):
@@ -134,7 +171,7 @@ class HybridSpeakerTracker:
         sentence["spk"] = self.display_map[raw_spk]
 
     @torch.no_grad()
-    def finalize(self, sentences, min_split_s=3.0):
+    def finalize(self, sentences, min_split_s=0.6):
         """Final re-clustering for accurate speaker assignment."""
         if not self.all_embeddings or not sentences:
             return sentences
@@ -243,8 +280,10 @@ class RealtimeASRSession:
         sample_rate=16000,
         chunk_ms=960,
         response_mode="streaming",
+        device="cuda:0",
     ):
         self.vllm_engine = vllm_engine
+        self.device = device
         self.asr_kwargs = asr_kwargs
         self.vad = vad
         self.sample_rate = sample_rate
@@ -268,6 +307,8 @@ class RealtimeASRSession:
         audio_int16 = np.frombuffer(pcm_bytes, dtype=np.int16)
         audio_float = audio_int16.astype(np.float32) / 32768.0
         self.audio_buffer = np.concatenate([self.audio_buffer, audio_float])
+        if self.response_mode == "non_streaming":
+            return
 
         new_audio = self.audio_buffer[self.vad_fed_samples:]
         if len(new_audio) > 0:
@@ -275,16 +316,23 @@ class RealtimeASRSession:
             self.vad_fed_samples = len(self.audio_buffer)
 
             for seg in new_confirmed:
-                seg_text = self._decode_segment(seg)
+                self._lock_segment(seg)
                 self.prev_text = ""
-                if not seg_text.strip():
-                    continue
-                self.locked_sentences.append({"text": seg_text, "start": int(seg[0]), "end": int(seg[1])})
-                if self.spk_tracker:
-                    s0 = int(seg[0] * self.sample_rate / 1000)
-                    s1 = min(int(seg[1] * self.sample_rate / 1000), len(self.audio_buffer))
-                    self.spk_tracker.assign_streaming(self.audio_buffer[s0:s1], seg[0]/1000, seg[1]/1000, self.locked_sentences[-1])
-                logger.info(f"Locked: [{seg[0]}-{seg[1]}ms] \"{seg_text[:40]}\"")
+
+    def _lock_segment(self, seg):
+        """转写已结束的语音片段，并将它纳入说话人聚类。"""
+        text = self._decode_segment(seg)
+        if not text.strip():
+            return
+        start_ms, end_ms = seg
+        sentence = {"text": text, "start": int(start_ms), "end": int(end_ms)}
+        if self.spk_tracker:
+            start = int(start_ms * self.sample_rate / 1000)
+            end = min(int(end_ms * self.sample_rate / 1000), len(self.audio_buffer))
+            self.spk_tracker.assign_streaming(
+                self.audio_buffer[start:end], start_ms / 1000, end_ms / 1000, sentence
+            )
+        self.locked_sentences.append(sentence)
 
     def should_decode(self):
         if self.response_mode != "streaming":
@@ -296,8 +344,61 @@ class RealtimeASRSession:
         if mode in {"streaming", "non_streaming"}:
             self.response_mode = mode
 
+    def transcribe_file(self, pcm_chunks: list[bytes]) -> list[dict]:
+        """先分配说话人，再分别转写各说话人的语音区间。"""
+        samples = np.frombuffer(b"".join(pcm_chunks), dtype=np.int16).astype(np.float32) / 32768.0
+        return self._transcribe_samples(samples)
+
+    def _transcribe_samples(self, audio: np.ndarray) -> list[dict]:
+        samples = np.asarray(audio, dtype=np.float32)
+        self.reset()
+        self.audio_buffer = samples
+        if len(samples) == 0:
+            return []
+
+        chunk_samples = self.sample_rate // 10
+        vad_segments = []
+        for offset in range(0, len(samples), chunk_samples):
+            end = min(offset + chunk_samples, len(samples))
+            is_last = end >= len(samples)
+            vad_segments.extend(self.vad.feed(torch.from_numpy(samples[offset:end]), is_final=is_last))
+        if self.vad.current_speech_start is not None:
+            end_ms = len(samples) * 1000 // self.sample_rate
+            vad_segments.append([self.vad.current_speech_start, end_ms])
+            self.vad.current_speech_start = None
+
+        vad_segments = [(int(start), int(end)) for start, end in vad_segments if end > start]
+        turns = self.spk_tracker.diarize_file(self.audio_buffer, vad_segments, self.sample_rate) if self.spk_tracker else []
+        turns_ms = [(round(start * 1000), round(end * 1000), int(spk)) for start, end, spk in turns]
+        speaker_ids = {}
+        first_turn = 0
+        for start, end in vad_segments:
+            # 保持原 VAD 边界，避免跨静音合并或把窗口补齐部分送去转写。
+            while first_turn < len(turns_ms) and turns_ms[first_turn][1] <= start:
+                first_turn += 1
+            parts = []
+            for turn_start, turn_end, speaker in turns_ms[first_turn:]:
+                if turn_start >= end:
+                    break
+                part_start = max(start, turn_start)
+                part_end = min(end, turn_end)
+                if part_end > part_start:
+                    parts.append((part_start, part_end, speaker))
+
+            for part_start, part_end, speaker in parts or [(start, end, None)]:
+                text = self._decode_segment((part_start, part_end))
+                if text.strip():
+                    row = {"text": text, "start": part_start, "end": part_end}
+                    if self.spk_tracker and speaker is not None:
+                        row["spk"] = speaker_ids.setdefault(speaker, len(speaker_ids))
+                    self.locked_sentences.append(row)
+        return self.locked_sentences
+
     @torch.no_grad()
     def decode(self, is_final=False):
+        if is_final and self.response_mode == "non_streaming":
+            self._transcribe_samples(self.audio_buffer)
+            return self._build_response(is_final=True)
         if len(self.audio_buffer) < self.chunk_samples:
             return self._build_response(is_final)
 
@@ -307,17 +408,11 @@ class RealtimeASRSession:
                 new_confirmed = self.vad.feed(torch.from_numpy(remaining).float(), is_final=True)
                 self.vad_fed_samples = len(self.audio_buffer)
                 for seg in new_confirmed:
-                    seg_text = self._decode_segment(seg)
-                    if not seg_text.strip():
-                        continue
-                    self.locked_sentences.append({"text": seg_text, "start": int(seg[0]), "end": int(seg[1])})
+                    self._lock_segment(seg)
 
             if self.vad.current_speech_start is not None:
                 end_ms = int(len(self.audio_buffer) * 1000 / self.sample_rate)
-                seg = [self.vad.current_speech_start, end_ms]
-                seg_text = self._decode_segment(seg)
-                if seg_text.strip():
-                    self.locked_sentences.append({"text": seg_text, "start": int(seg[0]), "end": int(seg[1])})
+                self._lock_segment([self.vad.current_speech_start, end_ms])
                 self.vad.current_speech_start = None
 
             if self.spk_tracker and self.locked_sentences:
@@ -337,13 +432,13 @@ class RealtimeASRSession:
 
         audio_tensor = torch.from_numpy(seg_audio).float()
         try:
-            results = self.vllm_engine.generate(
-                inputs=[audio_tensor],
-                hotwords=self.asr_kwargs.get("hotwords"),
-                language=self.asr_kwargs.get("language"),
+            text = _generate_asr(
+                self.vllm_engine,
+                audio_tensor,
+                asr_kwargs=self.asr_kwargs,
                 max_new_tokens=200,
+                device=self.device,
             )
-            text = results[0]["text"] if results else ""
             text = _clean_asr_text(text)
         except Exception as e:
             logger.error(f"ASR error: {e}")
@@ -358,10 +453,10 @@ class RealtimeASRSession:
         if text.strip() and not self.first_decode_done:
             self.first_decode_done = True
 
-        tokenizer = self.vllm_engine._engine.tokenizer
-        encoded = tokenizer.encode(text)
-        if len(encoded) > 5:
-            self.prev_text = tokenizer.decode(encoded[:-5], skip_special_tokens=True)
+        tokenizer = getattr(getattr(self.vllm_engine, "_engine", None), "tokenizer", None)
+        if tokenizer is not None:
+            encoded = tokenizer.encode(text)
+            self.prev_text = tokenizer.decode(encoded[:-5], skip_special_tokens=True) if len(encoded) > 5 else ""
         else:
             self.prev_text = ""
 
@@ -377,13 +472,13 @@ class RealtimeASRSession:
             return ""
         audio_tensor = torch.from_numpy(seg_audio).float()
         try:
-            results = self.vllm_engine.generate(
-                inputs=[audio_tensor],
-                hotwords=self.asr_kwargs.get("hotwords"),
-                language=self.asr_kwargs.get("language"),
+            text = _generate_asr(
+                self.vllm_engine,
+                audio_tensor,
+                asr_kwargs=self.asr_kwargs,
                 max_new_tokens=512,
+                device=self.device,
             )
-            text = results[0]["text"] if results else ""
             text = _clean_asr_text(text)
             self.prev_seg_text = text
             return text
@@ -430,16 +525,28 @@ def load_models(args):
     global _vllm_engine, _asr_kwargs, _vad_model, _spk_model
     if _vllm_engine is None:
         from funasr import AutoModel
-        from funasr.auto.auto_model_vllm import AutoModelVLLM
 
-        logger.info(f"Loading ASR (vLLM): {args.model}")
-        _vllm_engine = AutoModelVLLM(
-            model=args.model, hub=args.hub, device=args.device,
-            dtype=getattr(args, 'dtype', 'bf16'),
-            tensor_parallel_size=getattr(args, 'tensor_parallel_size', 1),
-            gpu_memory_utilization=getattr(args, 'gpu_memory_utilization', 0.8),
-            max_model_len=getattr(args, 'max_model_len', 2048),
-        )
+        if args.device.startswith("cpu"):
+            logger.info("Loading ASR (FunASR PyTorch CPU): %s", args.model)
+            _vllm_engine = AutoModel(
+                model=args.model,
+                hub=args.hub,
+                device=args.device,
+                disable_update=True,
+                check_latest=False,
+                disable_pbar=True,
+            )
+        else:
+            from funasr.auto.auto_model_vllm import AutoModelVLLM
+
+            logger.info("Loading ASR (vLLM): %s", args.model)
+            _vllm_engine = AutoModelVLLM(
+                model=args.model, hub=args.hub, device=args.device,
+                dtype=getattr(args, 'dtype', 'bf16'),
+                tensor_parallel_size=getattr(args, 'tensor_parallel_size', 1),
+                gpu_memory_utilization=getattr(args, 'gpu_memory_utilization', 0.8),
+                max_model_len=getattr(args, 'max_model_len', 2048),
+            )
 
         _asr_kwargs = {}
         hw_file = getattr(args, 'hotword_file', '热词列表')
@@ -467,7 +574,7 @@ def create_session(args):
     vllm_engine, asr_kwargs, vad_model, spk_model = load_models(args)
     vad = DynamicStreamingVAD(vad_model)
     spk_tracker = HybridSpeakerTracker(spk_model, args.device)
-    return RealtimeASRSession(vllm_engine, asr_kwargs, vad, spk_tracker=spk_tracker)
+    return RealtimeASRSession(vllm_engine, asr_kwargs, vad, spk_tracker=spk_tracker, device=args.device)
 
 
 def _parse_text_command(raw_message: str):

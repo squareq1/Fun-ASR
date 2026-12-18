@@ -41,6 +41,7 @@ def parse_hotwords(raw_hotwords: str) -> list[str]:
 
 def build_app(args) -> FastAPI:
     app = FastAPI(title="Fun-ASR HTTP Service", version="0.1.0")
+    infer_lock = asyncio.Lock()
 
     @app.on_event("startup")
     async def startup() -> None:
@@ -106,21 +107,17 @@ def build_app(args) -> FastAPI:
     ):
         try:
             session = create_session(args)
-            session.set_response_mode("non_streaming")
             session.asr_kwargs = dict(session.asr_kwargs)
             session.asr_kwargs["language"] = language or args.language
             session.asr_kwargs["hotwords"] = parse_hotwords(hotwords)
             _audio, pcm_chunks, audio_total_ms = await _load_upload_to_chunks(file)
+            async with infer_lock:
+                sentences = await asyncio.to_thread(session.transcribe_file, pcm_chunks)
 
-            session.reset()
-            session.is_active = True
-            for chunk in pcm_chunks:
-                session.add_audio(chunk)
-            raw_result = session.decode(is_final=True)
             result = build_result_payload(
-                sentences=raw_result.get("sentences"),
-                partial=raw_result.get("partial", ""),
-                partial_start_ms=raw_result.get("partial_start_ms", 0),
+                sentences=sentences,
+                partial="",
+                partial_start_ms=0,
                 duration_ms=audio_total_ms,
                 is_final=True,
                 transport="http",
@@ -150,9 +147,14 @@ def build_app(args) -> FastAPI:
                     session.reset()
                     session.is_active = True
                     for chunk in pcm_chunks:
-                        session.add_audio(chunk)
-                        if session.should_decode():
-                            raw_partial = session.decode(is_final=False)
+                        async with infer_lock:
+                            await asyncio.to_thread(session.add_audio, chunk)
+                            raw_partial = (
+                                await asyncio.to_thread(session.decode, False)
+                                if session.should_decode()
+                                else None
+                            )
+                        if raw_partial is not None:
                             payload = build_result_payload(
                                 sentences=raw_partial.get("sentences"),
                                 partial=raw_partial.get("partial", ""),
@@ -164,7 +166,8 @@ def build_app(args) -> FastAPI:
                             )
                             yield json.dumps(payload, ensure_ascii=False) + "\n"
                             await asyncio.sleep(0)
-                    raw_final = session.decode(is_final=True)
+                    async with infer_lock:
+                        raw_final = await asyncio.to_thread(session.decode, True)
                     final_payload = build_result_payload(
                         sentences=raw_final.get("sentences"),
                         partial=raw_final.get("partial", ""),
@@ -193,8 +196,8 @@ async def _load_upload_to_chunks(file: UploadFile):
         temp_path = Path(handle.name)
         handle.write(await file.read())
     try:
-        audio = load_audio_array(temp_path)
-        chunks = iter_pcm_chunks(audio)
+        audio = await asyncio.to_thread(load_audio_array, temp_path)
+        chunks = await asyncio.to_thread(iter_pcm_chunks, audio)
         return audio, chunks, duration_ms(audio)
     finally:
         temp_path.unlink(missing_ok=True)
